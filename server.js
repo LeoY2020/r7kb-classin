@@ -9,7 +9,7 @@ const { loadSession, login, SESSION_PATH } = require('./src/session');
 const { loadQuestions, finalize } = require('./src/export');
 const {
   startQrLogin, pollQrLogin, passwordLogin, exchangeToken, sessionFromLoginData, newDeviceId,
-  getVerifyType, getVerifyToken, webLogin, sessionFromWebLogin,
+  getVerifyType, getVerifyToken, webLogin, sessionFromWebLogin, createCookieJar,
 } = require('./src/login');
 
 const PORT = Number(process.env.PORT) || 8787;
@@ -17,6 +17,22 @@ const WEB_DIST = path.join(__dirname, 'web', 'dist');
 
 // 运行状态：登录成功后的真实会话
 const state = { mode: 'none', loginMethod: '', session: null, message: '' };
+
+// 手机号登录验证码会话：保存 dynamic/verify 两个域之间共享的 Cookie
+const loginJars = new Map();
+function newLoginSession() {
+  const id = `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 10)}`;
+  loginJars.set(id, { jar: createCookieJar(), at: Date.now() });
+  for (const [k, v] of loginJars) {
+    if (Date.now() - v.at > 10 * 60 * 1000) loginJars.delete(k);
+  }
+  return id;
+}
+function takeLoginJar(id) {
+  if (!id) return createCookieJar();
+  const item = loginJars.get(id);
+  return item ? item.jar : createCookieJar();
+}
 
 function send(res, status, obj) {
   res.writeHead(status, {
@@ -258,8 +274,10 @@ async function handleApi(req, res, url) {
     const account = String(body.account || '').trim();
     if (!account) return send(res, 400, { ok: false, error: '缺少账号' });
     try {
-      const verifyType = await getVerifyType(account);
-      return send(res, 200, { ok: true, data: { verifyType } });
+      const sessionId = newLoginSession();
+      const jar = takeLoginJar(sessionId);
+      const verifyType = await getVerifyType(account, jar);
+      return send(res, 200, { ok: true, data: { verifyType, sessionId } });
     } catch (e) {
       return send(res, 502, { ok: false, error: `获取验证类型失败：${e.message}` });
     }
@@ -271,11 +289,12 @@ async function handleApi(req, res, url) {
     const verifyType = String(body.verifyType || '2');
     const ticket = String(body.ticket || '');
     const randstr = String(body.randstr || '');
+    const jar = takeLoginJar(String(body.sessionId || ''));
     if (!account || !ticket || !randstr) return send(res, 400, { ok: false, error: '验证信息不完整' });
     try {
-      const verifyToken = await getVerifyToken({ account, verifyType, ticket, randstr });
+      const verifyToken = await getVerifyToken({ account, verifyType, ticket, randstr, jar });
       if (!verifyToken) return send(res, 502, { ok: false, error: '安全验证未通过，请重试' });
-      return send(res, 200, { ok: true, data: { verifyToken } });
+      return send(res, 200, { ok: true, data: { verifyToken, sessionId: String(body.sessionId || '') } });
     } catch (e) {
       return send(res, 502, { ok: false, error: `安全验证失败：${e.message}` });
     }
@@ -285,6 +304,7 @@ async function handleApi(req, res, url) {
     const body = await readBody(req);
     const account = String(body.account || body.email || body.mobile || '').trim();
     const password = String(body.password || '');
+    const sessionId = String(body.sessionId || '');
     if (!account || !password) return send(res, 400, { ok: false, error: '请输入账号与密码' });
 
     // 手机号：走账号中心网页登录，需先完成腾讯验证码换取 verifyToken
@@ -302,7 +322,8 @@ async function handleApi(req, res, url) {
         });
       }
       try {
-        const { data, cookies } = await webLogin({ mobile: account, password, verifyType, verifyToken });
+        const jar = takeLoginJar(sessionId);
+        const { data, cookies } = await webLogin({ mobile: account, password, verifyType, verifyToken, jar });
         const s = sessionFromWebLogin(data, cookies);
         if (!s.token) {
           const detail = JSON.stringify(data || {}).slice(0, 180);

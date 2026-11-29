@@ -148,11 +148,17 @@ function LoginView({ status, onPassword, onLocal, onQrDone, loading, error }) {
     if (!value.includes('@') && /^\+?\d[\d\s-]{5,}$/.test(value)) {
       setPhoneNotice('正在启动安全验证…');
       try {
-        const vt = await api.verifyType(value);
+        const vtRes = await api.verifyType(value);
+        const verifyType = vtRes.verifyType;
+        const sessionId = vtRes.sessionId;
         const { ticket, randstr } = await runPhoneCaptcha();
-        const verifyToken = await api.verifyToken({ account: value, verifyType: vt, ticket, randstr });
+        const tokenRes = await api.verifyToken({
+          account: value, verifyType, ticket, randstr, sessionId,
+        });
         setPhoneNotice('');
-        onPassword({ account: value, password, verifyType: vt, verifyToken });
+        onPassword({
+          account: value, password, verifyType, verifyToken: tokenRes.verifyToken, sessionId,
+        });
       } catch (err) {
         setPhoneNotice(err.message || '安全验证失败');
       }

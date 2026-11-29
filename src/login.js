@@ -111,21 +111,43 @@ function sessionFromLoginData(data) {
 
 // ---- 账号中心（网页端）登录：手机号密码 + 腾讯验证码 ----
 // 说明：账号中心接口使用 form-urlencoded / JSON，不需要 X-EEO-SIGN，仅带 X-APP-ID。
+// 验证码、换 token、登录三步必须在同一 Cookie 会话内完成，否则服务端会返回“参数不全或错误”。
 const WEB_HOST = 'https://dynamic.eeo.cn';
 const VERIFY_HOST = 'https://verify.eeo.cn';
+const WEB_ORIGIN = 'https://www.eeo.cn';
 
-async function webPost(host, path, bodyObj, form) {
+function createCookieJar() {
+  return new Map();
+}
+
+function absorbCookies(jar, cookies) {
+  if (!jar) return;
+  for (const line of cookies || []) {
+    const first = String(line).split(';')[0];
+    const i = first.indexOf('=');
+    if (i > 0) jar.set(first.slice(0, i).trim(), first.slice(i + 1).trim());
+  }
+}
+
+function cookieHeader(jar) {
+  if (!jar || !jar.size) return '';
+  return [...jar.entries()].map(([k, v]) => `${k}=${v}`).join('; ');
+}
+
+async function webPost(host, path, bodyObj, form, jar) {
   const body = form
     ? new URLSearchParams(Object.entries(bodyObj).map(([k, v]) => [k, String(v)])).toString()
     : JSON.stringify(bodyObj);
-  const res = await fetch(host + path, {
-    method: 'POST',
-    headers: {
-      'Content-Type': form ? 'application/x-www-form-urlencoded' : 'application/json',
-      'X-APP-ID': 'classin',
-    },
-    body,
-  });
+  const headers = {
+    'Content-Type': form ? 'application/x-www-form-urlencoded' : 'application/json',
+    'X-APP-ID': 'classin',
+    Origin: WEB_ORIGIN,
+    Referer: `${WEB_ORIGIN}/`,
+    'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Safari/537.36',
+  };
+  const cookie = cookieHeader(jar);
+  if (cookie) headers.Cookie = cookie;
+  const res = await fetch(host + path, { method: 'POST', headers, body });
   const text = await res.text();
   let json;
   try {
@@ -133,38 +155,39 @@ async function webPost(host, path, bodyObj, form) {
   } catch {
     throw new Error(`ClassIn 账号中心返回非 JSON 响应（HTTP ${res.status}）`);
   }
+  const cookies = typeof res.headers.getSetCookie === 'function' ? res.headers.getSetCookie() : [];
+  absorbCookies(jar, cookies);
   if (!json.error_info || Number(json.error_info.errno) !== 1) {
     const msg = json.error_info && json.error_info.error ? json.error_info.error : '请求失败';
     const err = new Error(msg);
     err.errno = json.error_info && json.error_info.errno;
     throw err;
   }
-  const cookies = typeof res.headers.getSetCookie === 'function' ? res.headers.getSetCookie() : [];
   return { data: json.data, cookies };
 }
 
 // 查询账号密码登录需要的验证码类型（2 = 腾讯验证码）
-async function getVerifyType(account) {
-  const { data } = await webPost(WEB_HOST, '/usercenter/v2/web/user/getVerifyType', { account }, false);
+async function getVerifyType(account, jar) {
+  const { data } = await webPost(WEB_HOST, '/usercenter/v2/web/user/getVerifyType', { account }, false, jar);
   return String((data && data.verify_type) || '2');
 }
 
 // 用腾讯验证码的 ticket/randstr 换取 verifyToken
-async function getVerifyToken({ account, verifyType, ticket, randstr }) {
+async function getVerifyToken({ account, verifyType, ticket, randstr, jar }) {
   const { data } = await webPost(VERIFY_HOST, '/usercenter/v2/web/user/getVerifyToken', {
     verifyType,
     txTicket: ticket,
     txRandStr: randstr,
     txCheckSource: 1,
     account,
-  }, false);
+  }, false, jar);
   return data && data.token ? String(data.token) : '';
 }
 
 // 手机号/邮箱密码登录（账号中心网页端）
 async function webLogin({
   mobile = '', email = '', password, verifyType, verifyToken,
-  domain = 'eeo.cn', rememberAccount = '0',
+  domain = '.eeo.cn', rememberAccount = '0', jar,
 }) {
   return webPost(WEB_HOST, '/usercenter/v2/web/auth/login', {
     mobile,
@@ -176,7 +199,7 @@ async function webLogin({
     verifyType,
     verifyToken,
     scene: '1',
-  }, true);
+  }, true, jar);
 }
 
 function decodeJwtPayload(token) {
@@ -218,5 +241,5 @@ function sessionFromWebLogin(data, cookies = []) {
 
 module.exports = {
   newDeviceId, v2, startQrLogin, pollQrLogin, passwordLogin, exchangeToken, sessionFromLoginData,
-  getVerifyType, getVerifyToken, webLogin, sessionFromWebLogin,
+  getVerifyType, getVerifyToken, webLogin, sessionFromWebLogin, createCookieJar,
 };
