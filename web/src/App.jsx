@@ -140,28 +140,19 @@ function LoginView({ status, onPassword, onLocal, onQrDone, loading, error }) {
   const submit = async (e) => {
     e.preventDefault();
     const value = email.trim();
-    if (!value || !password) {
-      setPhoneNotice('请输入账号与密码');
+    if (!value) {
+      setPhoneNotice('请输入账号');
       return;
     }
-    // 手机号：先完成腾讯验证码，再走账号中心真实登录
+    // 手机号：跳转 ClassIn 官方登录页，成功后带 jwt 回跳（验证码在用户本地完成）
     if (!value.includes('@') && /^\+?\d[\d\s-]{5,}$/.test(value)) {
-      setPhoneNotice('正在启动安全验证…');
-      try {
-        const vtRes = await api.verifyType(value);
-        const verifyType = vtRes.verifyType;
-        const sessionId = vtRes.sessionId;
-        const { ticket, randstr } = await runPhoneCaptcha();
-        const tokenRes = await api.verifyToken({
-          account: value, verifyType, ticket, randstr, sessionId,
-        });
-        setPhoneNotice('');
-        onPassword({
-          account: value, password, verifyType, verifyToken: tokenRes.verifyToken, sessionId,
-        });
-      } catch (err) {
-        setPhoneNotice(err.message || '安全验证失败');
-      }
+      const redirect = `${window.location.origin}/`;
+      setPhoneNotice('正在跳转 ClassIn 官方登录页，请完成验证…');
+      window.location.href = `https://accounts.eeo.cn/?redirecturl=${encodeURIComponent(redirect)}`;
+      return;
+    }
+    if (!password) {
+      setPhoneNotice('请输入密码');
       return;
     }
     setPhoneNotice('');
@@ -613,6 +604,25 @@ export default function App() {
       setLoading('');
     }
   };
+
+  // ClassIn 官方登录页回跳：从 URL 中取出 jwt 并建立会话
+  useEffect(() => {
+    const jwt = new URLSearchParams(window.location.search).get('jwt');
+    if (!jwt) return;
+    window.history.replaceState(null, '', window.location.pathname);
+    (async () => {
+      setError('');
+      setLoading('password');
+      try {
+        const s = await api.loginToken(jwt);
+        await enterWorkspace(s);
+      } catch (e) {
+        flashError(e.message);
+      } finally {
+        setLoading('');
+      }
+    })();
+  }, []);
 
   useEffect(() => {
     api.status().then(async (s) => {

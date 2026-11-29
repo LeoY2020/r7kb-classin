@@ -114,6 +114,12 @@ async function establishSession(loginData, method) {
   }
   const s = sessionFromLoginData(payload);
   mergeLocalSession(s);
+  // 云端无本机会话时，可用环境变量指定学校/课程
+  if (!s.schoolSid && process.env.CLASSIN_SID) s.schoolSid = String(process.env.CLASSIN_SID);
+  if (!s.courseId && process.env.CLASSIN_COURSE_ID) {
+    s.courseId = String(process.env.CLASSIN_COURSE_ID);
+    s.courseIds = [s.courseId];
+  }
   if (!s.uid) throw new Error('登录响应缺少用户 UID');
   if (!s.token) throw new Error('登录响应缺少访问令牌');
   if (!s.schoolSid && s.courseId) throw new Error('缺少学校 SID，无法继续');
@@ -298,6 +304,23 @@ async function handleApi(req, res, url) {
       return send(res, 200, { ok: true, data: { verifyToken, sessionId: String(body.sessionId || '') } });
     } catch (e) {
       return send(res, 502, { ok: false, error: `安全验证失败：${e.message}` });
+    }
+  }
+
+  // ClassIn 官方登录页回跳携带的 jwt
+  if (route === '/api/login/token' && req.method === 'POST') {
+    const body = await readBody(req);
+    const jwt = String(body.jwt || '');
+    if (!jwt || jwt.split('.').length !== 3) {
+      return send(res, 400, { ok: false, error: '缺少有效的登录令牌' });
+    }
+    try {
+      const s = sessionFromWebLogin({ loginJWT: jwt });
+      if (!s.token) throw new Error('令牌无效');
+      await establishSession(s, 'password');
+      return send(res, 200, { ok: true, data: statusPayload() });
+    } catch (e) {
+      return send(res, 401, { ok: false, error: `登录失败：${e.message}` });
     }
   }
 

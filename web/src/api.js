@@ -21,6 +21,9 @@ export const api = {
   loginPassword: (payload) => request('/api/login/password', {
     method: 'POST', body: JSON.stringify(payload),
   }),
+  loginToken: (jwt) => request('/api/login/token', {
+    method: 'POST', body: JSON.stringify({ jwt }),
+  }),
   verifyType: (account) => request('/api/login/verify-type', {
     method: 'POST', body: JSON.stringify({ account }),
   }),
