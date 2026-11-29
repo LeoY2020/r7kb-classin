@@ -93,7 +93,7 @@ function parseExtra(data) {
 function sessionFromLoginData(data) {
   const extra = parseExtra(data);
   const uid = Number(data.uid || data.userId || extra.uid || extra.userId || 0);
-  const token = data.jwt || data.token
+  const token = data.jwt || data.token || data.loginJWT
     || (data.bgToken && data.bgToken.token)
     || extra.jwt || extra.token || '';
   const schoolSid = data.schoolId || data.SID || extra.schoolId || extra.SID || '';
@@ -218,7 +218,7 @@ function decodeJwtPayload(token) {
 function sessionFromWebLogin(data, cookies = []) {
   const d = data && typeof data === 'object' ? data : {};
   const merged = { ...d, ...(d.userInfo && typeof d.userInfo === 'object' ? d.userInfo : {}) };
-  let token = merged.token || merged.jwt || merged.authTicket || '';
+  let token = merged.loginJWT || merged.token || merged.jwt || merged.authTicket || '';
   if (!token) {
     for (const c of cookies) {
       const m = c.match(/(?:^|;\s*)(token|jwt|_eeos_token|_eeos_jwt)=([^;]+)/i);

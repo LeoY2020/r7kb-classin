@@ -104,8 +104,9 @@ async function verifySession(s) {
 // 用真实登录响应建立会话；必要时合并本机客户端会话中的学校/课程信息。
 async function establishSession(loginData, method) {
   let payload = loginData;
-  // 扫码登录返回一次性 token 时，先换取业务 JWT
-  if (!payload.jwt && payload.token && payload.uid) {
+  // 扫码登录返回一次性 token 时，先换取业务 JWT；网页登录返回的 JWT 无需换取
+  const looksLikeJwt = String(payload.token || '').split('.').length === 3;
+  if (!payload.jwt && payload.token && payload.uid && !looksLikeJwt) {
     try {
       const exchanged = await exchangeToken(payload.uid, payload.token);
       payload = { ...payload, ...exchanged };
