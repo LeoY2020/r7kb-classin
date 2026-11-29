@@ -9,6 +9,7 @@ const { loadSession, login, SESSION_PATH } = require('./src/session');
 const { loadQuestions, finalize } = require('./src/export');
 const {
   startQrLogin, pollQrLogin, passwordLogin, exchangeToken, sessionFromLoginData, newDeviceId,
+  getVerifyType, getVerifyToken, webLogin, sessionFromWebLogin,
 } = require('./src/login');
 
 const PORT = Number(process.env.PORT) || 8787;
@@ -252,19 +253,70 @@ async function handleApi(req, res, url) {
     }
   }
 
+  if (route === '/api/login/verify-type' && req.method === 'POST') {
+    const body = await readBody(req);
+    const account = String(body.account || '').trim();
+    if (!account) return send(res, 400, { ok: false, error: '缺少账号' });
+    try {
+      const verifyType = await getVerifyType(account);
+      return send(res, 200, { ok: true, data: { verifyType } });
+    } catch (e) {
+      return send(res, 502, { ok: false, error: `获取验证类型失败：${e.message}` });
+    }
+  }
+
+  if (route === '/api/login/verify-token' && req.method === 'POST') {
+    const body = await readBody(req);
+    const account = String(body.account || '').trim();
+    const verifyType = String(body.verifyType || '2');
+    const ticket = String(body.ticket || '');
+    const randstr = String(body.randstr || '');
+    if (!account || !ticket || !randstr) return send(res, 400, { ok: false, error: '验证信息不完整' });
+    try {
+      const verifyToken = await getVerifyToken({ account, verifyType, ticket, randstr });
+      if (!verifyToken) return send(res, 502, { ok: false, error: '安全验证未通过，请重试' });
+      return send(res, 200, { ok: true, data: { verifyToken } });
+    } catch (e) {
+      return send(res, 502, { ok: false, error: `安全验证失败：${e.message}` });
+    }
+  }
+
   if (route === '/api/login/password' && req.method === 'POST') {
     const body = await readBody(req);
-    const email = String(body.email || '').trim();
+    const account = String(body.account || body.email || body.mobile || '').trim();
     const password = String(body.password || '');
-    if (!email || !password) return send(res, 400, { ok: false, error: '请输入账号与密码' });
-    if (!email.includes('@')) {
-      return send(res, 400, {
-        ok: false,
-        error: '检测到手机号：ClassIn 手机号密码登录走客户端私有协议，网页端请使用扫码登录',
-      });
+    if (!account || !password) return send(res, 400, { ok: false, error: '请输入账号与密码' });
+
+    // 手机号：走账号中心网页登录，需先完成腾讯验证码换取 verifyToken
+    if (!account.includes('@')) {
+      const verifyToken = String(body.verifyToken || '');
+      const verifyType = String(body.verifyType || '2');
+      if (!verifyToken) {
+        let vt = verifyType;
+        try { vt = await getVerifyType(account); } catch { /* 保持默认 2 */ }
+        return send(res, 428, {
+          ok: false,
+          code: 'NEED_CAPTCHA',
+          verifyType: vt,
+          error: '手机号登录需要通过安全验证',
+        });
+      }
+      try {
+        const { data, cookies } = await webLogin({ mobile: account, password, verifyType, verifyToken });
+        const s = sessionFromWebLogin(data, cookies);
+        if (!s.token) {
+          const detail = JSON.stringify(data || {}).slice(0, 180);
+          return send(res, 502, { ok: false, error: `登录成功但未取得访问令牌：${detail}` });
+        }
+        await establishSession(s, 'password');
+        return send(res, 200, { ok: true, data: statusPayload() });
+      } catch (e) {
+        return send(res, 401, { ok: false, error: `登录失败：${e.message}` });
+      }
     }
+
     try {
-      const data = await passwordLogin(email, password);
+      const data = await passwordLogin(account, password);
       await establishSession(data, 'password');
       return send(res, 200, { ok: true, data: statusPayload() });
     } catch (e) {
@@ -400,6 +452,6 @@ const server = http.createServer((req, res) => {
   serveStatic(req, res, url);
 });
 
-server.listen(PORT, '127.0.0.1', () => {
-  console.log(`ClassIn 错题本服务已启动: http://127.0.0.1:${PORT}`);
+server.listen(PORT, '0.0.0.0', () => {
+  console.log(`ClassIn 错题本服务已启动: http://0.0.0.0:${PORT}`);
 });

@@ -9,6 +9,7 @@ async function request(path, options = {}) {
   if (!json.ok) {
     const err = new Error(json.error || '请求失败');
     err.status = res.status;
+    err.payload = json;
     throw err;
   }
   return json.data;
@@ -17,8 +18,14 @@ async function request(path, options = {}) {
 export const api = {
   status: () => request('/api/status'),
   loginLocal: () => request('/api/login/local', { method: 'POST', body: '{}' }),
-  loginPassword: (email, password) => request('/api/login/password', {
-    method: 'POST', body: JSON.stringify({ email, password }),
+  loginPassword: (payload) => request('/api/login/password', {
+    method: 'POST', body: JSON.stringify(payload),
+  }),
+  verifyType: (account) => request('/api/login/verify-type', {
+    method: 'POST', body: JSON.stringify({ account }),
+  }),
+  verifyToken: (payload) => request('/api/login/verify-token', {
+    method: 'POST', body: JSON.stringify(payload),
   }),
   qrStart: () => request('/api/login/qr/start', { method: 'POST', body: '{}' }),
   qrPoll: (uuid) => request('/api/login/qr/poll', { method: 'POST', body: JSON.stringify({ uuid }) }),

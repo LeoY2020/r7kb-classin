@@ -46,6 +46,43 @@ const QR_TEXT = {
   error: '二维码获取失败',
 };
 
+// 手机号密码登录需要先完成 ClassIn 的腾讯验证码
+const TENCENT_CAPTCHA_APPID = '2089622513';
+let captchaScriptPromise = null;
+
+function loadCaptchaScript() {
+  if (window.TencentCaptcha) return Promise.resolve();
+  if (!captchaScriptPromise) {
+    captchaScriptPromise = new Promise((resolve, reject) => {
+      const el = document.createElement('script');
+      el.src = 'https://turing.captcha.qcloud.com/TJCaptcha.js';
+      el.onload = () => resolve();
+      el.onerror = () => {
+        captchaScriptPromise = null;
+        el.remove();
+        reject(new Error('安全验证组件加载失败'));
+      };
+      document.head.appendChild(el);
+    });
+  }
+  return captchaScriptPromise;
+}
+
+async function runPhoneCaptcha() {
+  await loadCaptchaScript();
+  return new Promise((resolve, reject) => {
+    try {
+      const cap = new window.TencentCaptcha(TENCENT_CAPTCHA_APPID, (res) => {
+        if (res && res.ret === 0) resolve({ ticket: res.ticket, randstr: res.randstr });
+        else reject(new Error('安全验证未完成'));
+      }, {});
+      cap.show();
+    } catch {
+      reject(new Error('安全验证初始化失败'));
+    }
+  });
+}
+
 function LoginView({ status, onPassword, onLocal, onQrDone, loading, error }) {
   const [tab, setTab] = useState('password');
   const [email, setEmail] = useState('');
@@ -100,17 +137,29 @@ function LoginView({ status, onPassword, onLocal, onQrDone, loading, error }) {
     return () => { stop = true; clearInterval(timer); };
   }, [tab, qr?.uuid]);
 
-  const submit = (e) => {
+  const submit = async (e) => {
     e.preventDefault();
     const value = email.trim();
-    // 自动识别手机号：改走扫码登录（手机号密码走 ClassIn 客户端私有协议）
+    if (!value || !password) {
+      setPhoneNotice('请输入账号与密码');
+      return;
+    }
+    // 手机号：先完成腾讯验证码，再走账号中心真实登录
     if (!value.includes('@') && /^\+?\d[\d\s-]{5,}$/.test(value)) {
-      setPhoneNotice('检测到手机号，已切换到扫码登录');
-      setTab('qr');
+      setPhoneNotice('正在启动安全验证…');
+      try {
+        const vt = await api.verifyType(value);
+        const { ticket, randstr } = await runPhoneCaptcha();
+        const verifyToken = await api.verifyToken({ account: value, verifyType: vt, ticket, randstr });
+        setPhoneNotice('');
+        onPassword({ account: value, password, verifyType: vt, verifyToken });
+      } catch (err) {
+        setPhoneNotice(err.message || '安全验证失败');
+      }
       return;
     }
     setPhoneNotice('');
-    onPassword(value, password);
+    onPassword({ account: value, password });
   };
 
   return (
@@ -167,8 +216,9 @@ function LoginView({ status, onPassword, onLocal, onQrDone, loading, error }) {
               </label>
               <div className="login-form__row">
                 <label className="check"><input type="checkbox" defaultChecked /> 记住本机</label>
-                <span className="link-muted">邮箱可用密码登录；手机号请扫码</span>
+                <span className="link-muted">邮箱直接登录；手机号需完成安全验证</span>
               </div>
+              {phoneNotice ? <p className="qr-sub">{phoneNotice}</p> : null}
               <button className="btn btn--primary btn--block" disabled={!!loading}>
                 {loading === 'password' ? '正在登录…' : '登录'}
               </button>
@@ -566,11 +616,11 @@ export default function App() {
     return () => clearTimeout(timer.current);
   }, []);
 
-  const onPassword = async (email, password) => {
+  const onPassword = async (payload) => {
     setError('');
     setLoading('password');
     try {
-      const s = await api.loginPassword(email, password);
+      const s = await api.loginPassword(payload);
       await enterWorkspace(s);
     } catch (e) {
       flashError(e.message);

@@ -109,6 +109,114 @@ function sessionFromLoginData(data) {
   };
 }
 
+// ---- 账号中心（网页端）登录：手机号密码 + 腾讯验证码 ----
+// 说明：账号中心接口使用 form-urlencoded / JSON，不需要 X-EEO-SIGN，仅带 X-APP-ID。
+const WEB_HOST = 'https://dynamic.eeo.cn';
+const VERIFY_HOST = 'https://verify.eeo.cn';
+
+async function webPost(host, path, bodyObj, form) {
+  const body = form
+    ? new URLSearchParams(Object.entries(bodyObj).map(([k, v]) => [k, String(v)])).toString()
+    : JSON.stringify(bodyObj);
+  const res = await fetch(host + path, {
+    method: 'POST',
+    headers: {
+      'Content-Type': form ? 'application/x-www-form-urlencoded' : 'application/json',
+      'X-APP-ID': 'classin',
+    },
+    body,
+  });
+  const text = await res.text();
+  let json;
+  try {
+    json = JSON.parse(text);
+  } catch {
+    throw new Error(`ClassIn 账号中心返回非 JSON 响应（HTTP ${res.status}）`);
+  }
+  if (!json.error_info || Number(json.error_info.errno) !== 1) {
+    const msg = json.error_info && json.error_info.error ? json.error_info.error : '请求失败';
+    const err = new Error(msg);
+    err.errno = json.error_info && json.error_info.errno;
+    throw err;
+  }
+  const cookies = typeof res.headers.getSetCookie === 'function' ? res.headers.getSetCookie() : [];
+  return { data: json.data, cookies };
+}
+
+// 查询账号密码登录需要的验证码类型（2 = 腾讯验证码）
+async function getVerifyType(account) {
+  const { data } = await webPost(WEB_HOST, '/usercenter/v2/web/user/getVerifyType', { account }, false);
+  return String((data && data.verify_type) || '2');
+}
+
+// 用腾讯验证码的 ticket/randstr 换取 verifyToken
+async function getVerifyToken({ account, verifyType, ticket, randstr }) {
+  const { data } = await webPost(VERIFY_HOST, '/usercenter/v2/web/user/getVerifyToken', {
+    verifyType,
+    txTicket: ticket,
+    txRandStr: randstr,
+    txCheckSource: 1,
+    account,
+  }, false);
+  return data && data.token ? String(data.token) : '';
+}
+
+// 手机号/邮箱密码登录（账号中心网页端）
+async function webLogin({
+  mobile = '', email = '', password, verifyType, verifyToken,
+  domain = 'eeo.cn', rememberAccount = '0',
+}) {
+  return webPost(WEB_HOST, '/usercenter/v2/web/auth/login', {
+    mobile,
+    email,
+    password,
+    verificationCode: '',
+    domain,
+    rememberAccount,
+    verifyType,
+    verifyToken,
+    scene: '1',
+  }, true);
+}
+
+function decodeJwtPayload(token) {
+  if (!token || typeof token !== 'string') return {};
+  const part = token.split('.')[1];
+  if (!part) return {};
+  try {
+    const json = Buffer.from(part.replace(/-/g, '+').replace(/_/g, '/'), 'base64').toString('utf8');
+    return JSON.parse(json);
+  } catch {
+    return {};
+  }
+}
+
+// 从网页登录响应中尽力提取可用于业务接口的会话字段
+function sessionFromWebLogin(data, cookies = []) {
+  const d = data && typeof data === 'object' ? data : {};
+  const merged = { ...d, ...(d.userInfo && typeof d.userInfo === 'object' ? d.userInfo : {}) };
+  let token = merged.token || merged.jwt || merged.authTicket || '';
+  if (!token) {
+    for (const c of cookies) {
+      const m = c.match(/(?:^|;\s*)(token|jwt|_eeos_token|_eeos_jwt)=([^;]+)/i);
+      if (m) { token = decodeURIComponent(m[2]); break; }
+    }
+  }
+  if (!token && merged.redirectUrl) {
+    try {
+      const u = new URL(merged.redirectUrl);
+      token = u.searchParams.get('token') || u.searchParams.get('jwt') || '';
+      const uid = u.searchParams.get('uid');
+      if (uid) merged.uid = uid;
+    } catch { /* ignore */ }
+  }
+  const payload = decodeJwtPayload(token);
+  const uid = Number(merged.uid || merged.userId || (payload.data && payload.data.uid) || payload.uid || 0);
+  const session = sessionFromLoginData({ ...merged, uid, token });
+  return session;
+}
+
 module.exports = {
   newDeviceId, v2, startQrLogin, pollQrLogin, passwordLogin, exchangeToken, sessionFromLoginData,
+  getVerifyType, getVerifyToken, webLogin, sessionFromWebLogin,
 };
