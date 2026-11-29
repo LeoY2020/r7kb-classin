@@ -1,0 +1,7 @@
+node_modules/
+session.json
+web/dist/
+research/
+*.log
+out*.json
+.DS_Store

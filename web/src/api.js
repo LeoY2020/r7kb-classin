@@ -1,0 +1,29 @@
+// 前端 API 封装
+async function request(path, options = {}) {
+  const res = await fetch(path, {
+    headers: { 'Content-Type': 'application/json' },
+    ...options,
+  });
+  let json;
+  try { json = await res.json(); } catch { throw new Error(`服务返回异常（${res.status}）`); }
+  if (!json.ok) {
+    const err = new Error(json.error || '请求失败');
+    err.status = res.status;
+    throw err;
+  }
+  return json.data;
+}
+
+export const api = {
+  status: () => request('/api/status'),
+  loginLocal: () => request('/api/login/local', { method: 'POST', body: '{}' }),
+  loginPassword: (email, password) => request('/api/login/password', {
+    method: 'POST', body: JSON.stringify({ email, password }),
+  }),
+  qrStart: () => request('/api/login/qr/start', { method: 'POST', body: '{}' }),
+  qrPoll: (uuid) => request('/api/login/qr/poll', { method: 'POST', body: JSON.stringify({ uuid }) }),
+  logout: () => request('/api/logout', { method: 'POST', body: '{}' }),
+  classes: () => request('/api/classes'),
+  homeworks: (courseId) => request(`/api/homeworks?courseId=${encodeURIComponent(courseId)}`),
+  export: (payload) => request('/api/export', { method: 'POST', body: JSON.stringify(payload) }),
+};

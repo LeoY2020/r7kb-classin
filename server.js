@@ -1,0 +1,405 @@
+#!/usr/bin/env node
+// 本地 Web 服务：静态站点 + ClassIn 真实接口桥接。
+// 登录、班级、作业、题目数据全部来自 ClassIn 服务端或本机已登录客户端。
+const http = require('http');
+const fs = require('fs');
+const path = require('path');
+const { Session, ClassInApi } = require('./src/api');
+const { loadSession, login, SESSION_PATH } = require('./src/session');
+const { loadQuestions, finalize } = require('./src/export');
+const {
+  startQrLogin, pollQrLogin, passwordLogin, exchangeToken, sessionFromLoginData, newDeviceId,
+} = require('./src/login');
+
+const PORT = Number(process.env.PORT) || 8787;
+const WEB_DIST = path.join(__dirname, 'web', 'dist');
+
+// 运行状态：登录成功后的真实会话
+const state = { mode: 'none', loginMethod: '', session: null, message: '' };
+
+function send(res, status, obj) {
+  res.writeHead(status, {
+    'Content-Type': 'application/json; charset=utf-8',
+    'Cache-Control': 'no-store',
+  });
+  res.end(JSON.stringify(obj));
+}
+
+function readBody(req) {
+  return new Promise((resolve, reject) => {
+    let data = '';
+    req.on('data', (c) => {
+      data += c;
+      if (data.length > 2 * 1024 * 1024) reject(new Error('请求体过大'));
+    });
+    req.on('end', () => {
+      if (!data) return resolve({});
+      try { resolve(JSON.parse(data)); } catch { reject(new Error('请求体不是合法 JSON')); }
+    });
+    req.on('error', reject);
+  });
+}
+
+function publicSession(s) {
+  if (!s) return null;
+  return {
+    uid: s.uid,
+    nickname: s.nickname || '',
+    schoolSid: s.schoolSid,
+    courseId: s.courseId,
+    courseCount: (s.courseIds || []).length,
+  };
+}
+
+function statusPayload() {
+  return {
+    mode: state.mode,
+    connected: state.mode === 'real',
+    loginMethod: state.loginMethod,
+    message: state.message,
+    session: publicSession(state.session),
+    hasLocalSession: fs.existsSync(SESSION_PATH),
+  };
+}
+
+function mergeLocalSession(s) {
+  let local;
+  try { local = loadSession(); } catch { return; }
+  if (!local) return;
+  if (!s.uid) s.uid = local.uid;
+  if (String(local.uid) !== String(s.uid)) return;
+  s.token = s.token || local.token;
+  s.deviceId = s.deviceId || local.deviceId;
+  s.schoolSid = s.schoolSid || local.schoolSid;
+  s.courseId = s.courseId || local.courseId;
+  s.courseIds = local.courseIds || [];
+  s.clusters = local.clusters || {};
+  s.nickname = s.nickname || local.nickname || '';
+}
+
+async function verifySession(s) {
+  if (!s.courseId) return false;
+  const api = new ClassInApi(new Session({ ...s, courseId: s.courseId }));
+  await api.listCategories(s.courseId);
+  return true;
+}
+
+// 用真实登录响应建立会话；必要时合并本机客户端会话中的学校/课程信息。
+async function establishSession(loginData, method) {
+  let payload = loginData;
+  // 扫码登录返回一次性 token 时，先换取业务 JWT
+  if (!payload.jwt && payload.token && payload.uid) {
+    try {
+      const exchanged = await exchangeToken(payload.uid, payload.token);
+      payload = { ...payload, ...exchanged };
+    } catch { /* 保留原始响应继续尝试 */ }
+  }
+  const s = sessionFromLoginData(payload);
+  mergeLocalSession(s);
+  if (!s.uid) throw new Error('登录响应缺少用户 UID');
+  if (!s.token) throw new Error('登录响应缺少访问令牌');
+  if (!s.schoolSid && s.courseId) throw new Error('缺少学校 SID，无法继续');
+  if (!s.courseId && s.courseIds && s.courseIds.length) s.courseId = s.courseIds[0];
+
+  try {
+    await verifySession(s);
+  } catch (e) {
+    // 若登录接口返回的令牌不能直接用于业务接口，回退到本机客户端令牌（同一账号）
+    let local;
+    try { local = loadSession(); } catch { local = null; }
+    if (local && String(local.uid) === String(s.uid)) {
+      s.token = local.token;
+      s.deviceId = local.deviceId || s.deviceId;
+      s.schoolSid = local.schoolSid || s.schoolSid;
+      s.courseId = local.courseId || s.courseId;
+      s.courseIds = local.courseIds || s.courseIds;
+      s.clusters = local.clusters || s.clusters;
+      try {
+        await verifySession(s);
+      } catch (e2) {
+        throw new Error(`登录成功，但业务接口校验失败：${e2.message}`);
+      }
+    } else {
+      throw new Error(`登录成功，但业务接口校验失败：${e.message}`);
+    }
+  }
+
+  state.mode = 'real';
+  state.session = s;
+  state.loginMethod = method;
+  state.message = '已登录 ClassIn';
+  return state.session;
+}
+
+async function realClasses() {
+  const s = state.session;
+  const ids = [s.courseId, ...(s.courseIds || [])].filter(Boolean);
+  const uniq = [...new Set(ids.map(String))];
+  const out = [];
+  for (const id of uniq) {
+    const api = new ClassInApi(new Session({ ...s, courseId: id }));
+    try {
+      // eslint-disable-next-line no-await-in-loop
+      const cats = await api.listCategories(id);
+      const categories = (cats && cats.list) || [];
+      if (!categories.length) continue;
+      const catNames = categories.map((c) => c.name).join(' · ');
+      // eslint-disable-next-line no-await-in-loop
+      const detail = await api.getCourseByNo(id).catch(() => null);
+      const name = (detail && detail.courseName) || catNames || `课程 ${id}`;
+      const subtitle = [(detail && detail.schoolName), catNames].filter(Boolean).join(' · ') || `courseId ${id}`;
+      out.push({
+        courseId: id,
+        name,
+        subtitle,
+        schoolName: (detail && detail.schoolName) || '',
+        teachers: ((detail && detail.teachers) || []).map((t) => t.name).filter(Boolean).slice(0, 4),
+        nameSource: detail && detail.courseName ? 'api' : 'category',
+        categories: categories.map((c) => ({ categoryId: String(c.categoryId), name: c.name })),
+      });
+    } catch { /* 跳过不可用课程 */ }
+  }
+  return out;
+}
+
+async function realHomeworks(courseId) {
+  const s = state.session;
+  const api = new ClassInApi(new Session({ ...s, courseId }));
+  const cats = await api.listCategories(courseId);
+  const categories = (cats && cats.list) || [];
+  const homeworks = [];
+  for (const cat of categories) {
+    // eslint-disable-next-line no-await-in-loop
+    const unitsRes = await api.listStudentUnits(courseId, cat.categoryId);
+    const units = (unitsRes && unitsRes.list) || unitsRes || [];
+    const unitIds = units.map((u) => u.unitId).filter(Boolean);
+    if (!unitIds.length) continue;
+    // eslint-disable-next-line no-await-in-loop
+    const actRes = await api.listStudentActivities(courseId, cat.categoryId, unitIds);
+    const unitList = (actRes && actRes.list) || actRes || [];
+    for (const u of unitList) {
+      for (const a of u.activities || []) {
+        if (Number(a.type) !== 3) continue;
+        homeworks.push({
+          activityId: String(a.activityId),
+          categoryId: String(cat.categoryId),
+          categoryName: cat.name,
+          name: a.name,
+          endTime: a.endTime,
+          status: a.status ? (a.status.stStatus != null ? a.status.stStatus : a.status.status) : 0,
+          submitted: a.status ? a.status.submitTotal : 0,
+          total: a.status ? a.status.studentTotal : 0,
+        });
+      }
+    }
+  }
+  homeworks.sort((a, b) => (b.endTime || 0) - (a.endTime || 0));
+  return {
+    categories: categories.map((c) => ({ categoryId: String(c.categoryId), name: c.name })),
+    homeworks,
+  };
+}
+
+async function realExport(courseId, activityId, filter, select, simple) {
+  const s = state.session;
+  const api = new ClassInApi(new Session({ ...s, courseId }));
+  const homework = await api.getHomework(courseId, activityId);
+  if (!homework) throw new Error('未获取到该作业');
+  const questions = await loadQuestions(api, homework);
+  const meta = {
+    courseId: Number(courseId),
+    activityId: Number(homework.id || activityId),
+    activityName: homework.name,
+    examId: Number(homework.bizId),
+    filter: filter || 'all',
+    exportedAt: new Date().toISOString(),
+    totalTopics: questions.length,
+  };
+  return finalize({ meta, questions, filter, select, simple });
+}
+
+// ---- 路由 ----
+async function handleApi(req, res, url) {
+  const route = url.pathname;
+
+  if (route === '/api/status' && req.method === 'GET') {
+    return send(res, 200, { ok: true, data: statusPayload() });
+  }
+
+  if (route === '/api/login/qr/start' && req.method === 'POST') {
+    try {
+      const q = await startQrLogin();
+      return send(res, 200, { ok: true, data: q });
+    } catch (e) {
+      return send(res, 502, { ok: false, error: `获取登录二维码失败：${e.message}` });
+    }
+  }
+
+  if (route === '/api/login/qr/poll' && req.method === 'POST') {
+    const body = await readBody(req);
+    if (!body.uuid) return send(res, 400, { ok: false, error: '缺少 uuid' });
+    try {
+      const data = await pollQrLogin(body.uuid);
+      const status = Number(data.status || 0);
+      const hasIdentity = Number(data.uid || 0) > 0 || !!data.jwt;
+      if (hasIdentity) {
+        await establishSession(data, 'qr');
+        return send(res, 200, { ok: true, data: { status, done: true, ...statusPayload() } });
+      }
+      return send(res, 200, { ok: true, data: { status, done: false, message: status === 2 ? '已扫码，请在手机上确认' : '等待扫码' } });
+    } catch (e) {
+      return send(res, 502, { ok: false, error: `扫码状态查询失败：${e.message}` });
+    }
+  }
+
+  if (route === '/api/login/password' && req.method === 'POST') {
+    const body = await readBody(req);
+    const email = String(body.email || '').trim();
+    const password = String(body.password || '');
+    if (!email || !password) return send(res, 400, { ok: false, error: '请输入账号与密码' });
+    if (!email.includes('@')) {
+      return send(res, 400, {
+        ok: false,
+        error: '检测到手机号：ClassIn 手机号密码登录走客户端私有协议，网页端请使用扫码登录',
+      });
+    }
+    try {
+      const data = await passwordLogin(email, password);
+      await establishSession(data, 'password');
+      return send(res, 200, { ok: true, data: statusPayload() });
+    } catch (e) {
+      return send(res, 401, { ok: false, error: `登录失败：${e.message}` });
+    }
+  }
+
+  if (route === '/api/login/local' && req.method === 'POST') {
+    try {
+      let s;
+      // 优先复用已保存且可用的会话，避免重复扫描内存
+      try {
+        const local = loadSession();
+        const cached = {
+          uid: local.uid,
+          token: local.token,
+          deviceId: local.deviceId || newDeviceId(),
+          schoolSid: local.schoolSid,
+          courseId: local.courseId,
+          courseIds: local.courseIds || [],
+          clusters: local.clusters || {},
+          nickname: local.nickname || '',
+        };
+        await verifySession(cached);
+        s = cached;
+      } catch {
+        const info = await login();
+        s = {
+          uid: info.uid,
+          token: info.token,
+          deviceId: info.deviceId || newDeviceId(),
+          schoolSid: info.schoolSid,
+          courseId: info.courseId,
+          courseIds: info.courseIds || [],
+          clusters: info.clusters || {},
+        };
+        await verifySession(s);
+      }
+      state.mode = 'real';
+      state.session = s;
+      state.loginMethod = 'local';
+      state.message = '已读取本机 ClassIn 会话';
+      return send(res, 200, { ok: true, data: statusPayload() });
+    } catch (e) {
+      return send(res, 502, { ok: false, error: `读取本机会话失败：${e.message}` });
+    }
+  }
+
+  if (route === '/api/logout' && req.method === 'POST') {
+    state.mode = 'none';
+    state.session = null;
+    state.loginMethod = '';
+    state.message = '';
+    return send(res, 200, { ok: true, data: statusPayload() });
+  }
+
+  // 以下接口必须已登录
+  if (state.mode !== 'real') {
+    return send(res, 401, { ok: false, error: '请先登录 ClassIn' });
+  }
+
+  if (route === '/api/classes' && req.method === 'GET') {
+    try {
+      return send(res, 200, { ok: true, data: await realClasses() });
+    } catch (e) {
+      return send(res, 500, { ok: false, error: e.message });
+    }
+  }
+
+  if (route === '/api/homeworks' && req.method === 'GET') {
+    const courseId = url.searchParams.get('courseId');
+    if (!courseId) return send(res, 400, { ok: false, error: '缺少 courseId' });
+    try {
+      return send(res, 200, { ok: true, data: await realHomeworks(courseId) });
+    } catch (e) {
+      return send(res, 500, { ok: false, error: e.message });
+    }
+  }
+
+  if (route === '/api/export' && req.method === 'POST') {
+    const body = await readBody(req);
+    const { courseId, activityId, filter = 'all', select = '', simple = false } = body;
+    if (!courseId || !activityId) return send(res, 400, { ok: false, error: '缺少 courseId 或 activityId' });
+    try {
+      return send(res, 200, { ok: true, data: await realExport(courseId, activityId, filter, select, simple) });
+    } catch (e) {
+      return send(res, 500, { ok: false, error: e.message });
+    }
+  }
+
+  return send(res, 404, { ok: false, error: '接口不存在' });
+}
+
+// ---- 静态文件 ----
+const MIME = {
+  '.html': 'text/html; charset=utf-8',
+  '.js': 'text/javascript; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.json': 'application/json; charset=utf-8',
+  '.svg': 'image/svg+xml',
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.webp': 'image/webp',
+  '.woff2': 'font/woff2',
+  '.ico': 'image/x-icon',
+};
+
+function serveStatic(req, res, url) {
+  if (!fs.existsSync(WEB_DIST)) {
+    res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+    res.end(`<!doctype html><meta charset="utf-8"><title>ClassIn 错题本</title>
+<p style="font-family:system-ui;padding:40px;line-height:1.8">
+尚未构建前端。请运行 <code>npm install</code> 后执行 <code>npm run build</code>，再启动本服务；<br>
+开发模式请运行 <code>npm run dev</code> 并访问 Vite 地址。</p>`);
+    return;
+  }
+  let rel = decodeURIComponent(url.pathname);
+  if (rel === '/') rel = '/index.html';
+  let file = path.join(WEB_DIST, path.normalize(rel));
+  if (!file.startsWith(WEB_DIST)) { res.writeHead(403); res.end('Forbidden'); return; }
+  if (!fs.existsSync(file) || fs.statSync(file).isDirectory()) file = path.join(WEB_DIST, 'index.html');
+  const ext = path.extname(file).toLowerCase();
+  res.writeHead(200, { 'Content-Type': MIME[ext] || 'application/octet-stream' });
+  fs.createReadStream(file).pipe(res);
+}
+
+const server = http.createServer((req, res) => {
+  const url = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
+  if (url.pathname.startsWith('/api/')) {
+    handleApi(req, res, url).catch((e) => send(res, 500, { ok: false, error: e.message }));
+    return;
+  }
+  serveStatic(req, res, url);
+});
+
+server.listen(PORT, '127.0.0.1', () => {
+  console.log(`ClassIn 错题本服务已启动: http://127.0.0.1:${PORT}`);
+});

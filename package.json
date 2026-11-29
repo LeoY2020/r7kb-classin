@@ -1,0 +1,29 @@
+{
+  "name": "classin-answerbook",
+  "version": "1.2.0",
+  "private": true,
+  "type": "commonjs",
+  "description": "从已登录的 ClassIn Windows 客户端提取会话，导出班级作业中的题目并生成错题本 JSON，附带 React 网页版操作台",
+  "bin": {
+    "classin-answerbook": "bin/cli.js"
+  },
+  "scripts": {
+    "start": "node server.js",
+    "dev": "node scripts/dev.js",
+    "build": "vite build --config web/vite.config.js",
+    "preview": "node server.js",
+    "login": "node bin/cli.js login"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "dependencies": {
+    "qrcode": "^1.5.3",
+    "react": "^18.3.1",
+    "react-dom": "^18.3.1"
+  },
+  "devDependencies": {
+    "@vitejs/plugin-react": "^4.3.1",
+    "vite": "^5.4.0"
+  }
+}
