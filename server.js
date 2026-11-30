@@ -98,6 +98,18 @@ function mergeLocalSession(s) {
   s.nickname = s.nickname || local.nickname || '';
 }
 
+// 调试：只打印令牌结构与声明，不打印完整令牌
+const DEBUG_LOGIN = process.env.CLASSIN_DEBUG === '1';
+function jwtClaims(t) {
+  try {
+    const p = JSON.parse(Buffer.from(String(t).split('.')[1] || '', 'base64').toString('utf8'));
+    return { uid: p.uid || (p.data && p.data.uid), iat: p.iat, exp: p.exp, keys: Object.keys(p) };
+  } catch { return null; }
+}
+function logDebug(...args) {
+  if (DEBUG_LOGIN) console.log('[classin-login]', ...args);
+}
+
 async function verifySession(s) {
   if (!s.courseId) return false;
   const api = new ClassInApi(new Session({ ...s, courseId: s.courseId }));
@@ -107,10 +119,11 @@ async function verifySession(s) {
 
 // 用真实登录响应建立会话；必要时合并本机客户端会话中的学校/课程信息。
 async function establishSession(loginData, method) {
+  const isWebLogin = !!loginData.webLogin;
   let payload = loginData;
-  // 扫码登录返回一次性 token 时，先换取业务 JWT；网页登录返回的 JWT 无需换取
+  // 扫码登录返回一次性 token 时，先换取业务 JWT；网页登录的 JWT 单独处理
   const looksLikeJwt = String(payload.token || '').split('.').length === 3;
-  if (!payload.jwt && payload.token && payload.uid && !looksLikeJwt) {
+  if (!isWebLogin && !payload.jwt && payload.token && payload.uid && !looksLikeJwt) {
     try {
       const exchanged = await exchangeToken(payload.uid, payload.token);
       payload = { ...payload, ...exchanged };
@@ -118,26 +131,24 @@ async function establishSession(loginData, method) {
   }
   const s = sessionFromLoginData(payload);
   mergeLocalSession(s);
-  // 云端无本机会话时，可用环境变量指定学校/课程
-  if (!s.schoolSid && process.env.CLASSIN_SID) s.schoolSid = String(process.env.CLASSIN_SID);
-  if (!s.courseId && process.env.CLASSIN_COURSE_ID) {
-    s.courseId = String(process.env.CLASSIN_COURSE_ID);
-    s.courseIds = [s.courseId];
-  }
   if (!s.uid) throw new Error('登录响应缺少用户 UID');
   if (!s.token) throw new Error('登录响应缺少访问令牌');
   if (!s.deviceId) s.deviceId = SERVER_DEVICE_ID;
 
   // 网页登录返回的 JWT 需要换取客户端业务令牌
   let exchangeError = '';
-  if (s.webLogin) {
+  if (isWebLogin) {
+    logDebug('web login token', jwtClaims(s.token));
     try {
       const ex = await exchangeToken(s.uid, s.token);
+      logDebug('exchange result keys', ex ? Object.keys(ex) : null, 'errno ok');
       const t = ex && (ex.jwt || ex.token || (ex.bgToken && ex.bgToken.token));
       if (t) s.token = String(t);
       if (ex && (ex.schoolId || ex.SID)) s.schoolSid = String(ex.schoolId || ex.SID);
+      logDebug('token after exchange', jwtClaims(s.token));
     } catch (e) {
       exchangeError = e.message;
+      logDebug('exchange failed', e.errno, e.message);
     }
   }
   if (!s.schoolSid && s.courseId) throw new Error('缺少学校 SID，无法继续');
@@ -146,6 +157,11 @@ async function establishSession(loginData, method) {
   try {
     await verifySession(s);
   } catch (e) {
+    logDebug('verify failed', e.message);
+    if (process.env.CLASSIN_NO_LOCAL_FALLBACK === '1') {
+      const extra = exchangeError ? `；令牌换取失败：${exchangeError}` : '';
+      throw new Error(`登录成功，但业务接口校验失败：${e.message}${extra}`);
+    }
     // 若登录接口返回的令牌不能直接用于业务接口，回退到本机客户端令牌（同一账号）
     let local;
     try { local = loadSession(); } catch { local = null; }
