@@ -4,6 +4,7 @@
 const http = require('http');
 const fs = require('fs');
 const path = require('path');
+const crypto = require('crypto');
 const { Session, ClassInApi } = require('./src/api');
 const { loadSession, login, SESSION_PATH } = require('./src/session');
 const { loadQuestions, finalize } = require('./src/export');
@@ -37,12 +38,76 @@ function takeLoginJar(id) {
   return item ? item.jar : createCookieJar();
 }
 
-function send(res, status, obj) {
+function send(res, status, obj, extraHeaders) {
   res.writeHead(status, {
     'Content-Type': 'application/json; charset=utf-8',
     'Cache-Control': 'no-store',
+    ...(extraHeaders || {}),
   });
   res.end(JSON.stringify(obj));
+}
+
+// ---- 登录态持久化 ----
+// 云端 FaaS 会回收空闲实例，进程内存中的登录态不可靠。把会话签名后写入
+// HttpOnly Cookie，每次请求都能恢复，避免“能看到课程但点进去取作业失败”。
+const COOKIE_SECRET = process.env.CLASSIN_COOKIE_SECRET || 'r7kb-classin-answerbook-cookie-v1';
+const SESSION_COOKIE = 'ci_sess';
+
+function signSession(obj) {
+  const body = Buffer.from(JSON.stringify(obj)).toString('base64url');
+  const sig = crypto.createHmac('sha256', COOKIE_SECRET).update(body).digest('base64url');
+  return `${body}.${sig}`;
+}
+
+function verifySessionCookie(value) {
+  if (!value) return null;
+  const dot = String(value).lastIndexOf('.');
+  if (dot <= 0) return null;
+  const body = value.slice(0, dot);
+  const sig = value.slice(dot + 1);
+  const expected = crypto.createHmac('sha256', COOKIE_SECRET).update(body).digest('base64url');
+  const a = Buffer.from(sig);
+  const b = Buffer.from(expected);
+  if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) return null;
+  try { return JSON.parse(Buffer.from(body, 'base64url').toString('utf8')); } catch { return null; }
+}
+
+function parseCookies(req) {
+  const out = {};
+  const raw = req.headers.cookie || '';
+  for (const part of raw.split(';')) {
+    const i = part.indexOf('=');
+    if (i > 0) out[part.slice(0, i).trim()] = decodeURIComponent(part.slice(i + 1).trim());
+  }
+  return out;
+}
+
+function sessionCookieHeader(s, loginMethod) {
+  if (!s) return null;
+  const core = {
+    uid: s.uid, token: s.token, secret: s.secret || '', deviceId: s.deviceId,
+    schoolSid: s.schoolSid || '', courseId: s.courseId || '',
+    courseIds: s.courseIds || [], host: s.host || 's0d-cdn.eeo.cn',
+    classRole: s.classRole == null ? 1 : s.classRole,
+    clusterRole: s.clusterRole == null ? 0 : s.clusterRole,
+    identity: s.identity == null ? 2 : s.identity,
+    nickname: s.nickname || '', loginMethod: loginMethod || state.loginMethod || '',
+  };
+  return `${SESSION_COOKIE}=${signSession(core)}; Path=/; HttpOnly; SameSite=Lax; Max-Age=43200`;
+}
+
+function clearSessionCookieHeader() {
+  return `${SESSION_COOKIE}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0`;
+}
+
+function restoreSessionFromCookie(req) {
+  const core = verifySessionCookie(parseCookies(req)[SESSION_COOKIE]);
+  if (!core || !core.uid || !core.token) return false;
+  state.session = { ...core };
+  state.mode = 'real';
+  state.loginMethod = core.loginMethod || 'cookie';
+  state.message = '已恢复登录';
+  return true;
 }
 
 function readBody(req) {
@@ -196,6 +261,23 @@ function courseArray(data) {
   return data.list || data.courseList || data.dataList || data.courses || [];
 }
 
+// 解析所选课程对应的学校 SID / 身份等元信息；内存中没有时重新拉取课程列表。
+async function resolveCourseMeta(courseId) {
+  const find = (list) => (list || []).find((c) => String(c.courseId || c.cno) === String(courseId));
+  let meta = find(state.courses);
+  if (meta) return meta;
+  try {
+    const s = state.session;
+    const api = new ClassInApi(new Session({ ...s, courseId: s.courseId || '' }));
+    const list = courseArray(await api.listMyCourses(1, 200));
+    if (list.length) {
+      state.courses = list;
+      meta = find(list);
+    }
+  } catch { /* 忽略，调用方继续用已有会话信息 */ }
+  return meta;
+}
+
 async function realClasses() {
   const s = state.session;
 
@@ -254,7 +336,7 @@ async function realClasses() {
 async function realHomeworks(courseId) {
   const s = state.session;
   // 选中班级后补全该班级所属学校，供 legacy 接口使用
-  const meta = (state.courses || []).find((c) => String(c.courseId || c.cno) === String(courseId));
+  const meta = await resolveCourseMeta(courseId);
   if (meta) {
     s.courseId = String(courseId);
     const sid = meta.schoolUid || meta.schoolId;
@@ -298,6 +380,13 @@ async function realHomeworks(courseId) {
 
 async function realExport(courseId, activityId, filter, select, simple) {
   const s = state.session;
+  // 确保使用该课程所属学校的 SID（云端实例恢复会话后可能缺失）
+  const courseMeta = await resolveCourseMeta(courseId);
+  if (courseMeta) {
+    const sid = courseMeta.schoolUid || courseMeta.schoolId;
+    if (sid) s.schoolSid = String(sid);
+    s.courseId = String(courseId);
+  }
   const api = new ClassInApi(new Session({ ...s, courseId }));
   const homework = await api.getHomework(courseId, activityId);
   if (!homework) throw new Error('未获取到该作业');
@@ -319,6 +408,7 @@ async function handleApi(req, res, url) {
   const route = url.pathname;
 
   if (route === '/api/status' && req.method === 'GET') {
+    if (state.mode !== 'real') restoreSessionFromCookie(req);
     return send(res, 200, { ok: true, data: statusPayload() });
   }
 
@@ -340,7 +430,8 @@ async function handleApi(req, res, url) {
       const hasIdentity = Number(data.uid || 0) > 0 || !!data.jwt;
       if (hasIdentity) {
         await establishSession(data, 'qr');
-        return send(res, 200, { ok: true, data: { status, done: true, ...statusPayload() } });
+        return send(res, 200, { ok: true, data: { status, done: true, ...statusPayload() } },
+          { 'Set-Cookie': sessionCookieHeader(state.session, 'qr') });
       }
       return send(res, 200, { ok: true, data: { status, done: false, message: status === 2 ? '已扫码，请在手机上确认' : '等待扫码' } });
     } catch (e) {
@@ -391,7 +482,8 @@ async function handleApi(req, res, url) {
       if (!s.token) throw new Error('令牌无效');
       s.webLogin = true;
       await establishSession(s, 'password');
-      return send(res, 200, { ok: true, data: statusPayload() });
+      return send(res, 200, { ok: true, data: statusPayload() },
+        { 'Set-Cookie': sessionCookieHeader(state.session, 'password') });
     } catch (e) {
       return send(res, 401, { ok: false, error: `登录失败：${e.message}` });
     }
@@ -427,7 +519,8 @@ async function handleApi(req, res, url) {
           return send(res, 502, { ok: false, error: `登录成功但未取得访问令牌：${detail}` });
         }
         await establishSession(s, 'password');
-        return send(res, 200, { ok: true, data: statusPayload() });
+        return send(res, 200, { ok: true, data: statusPayload() },
+          { 'Set-Cookie': sessionCookieHeader(state.session, 'password') });
       } catch (e) {
         return send(res, 401, { ok: false, error: `登录失败：${e.message}` });
       }
@@ -436,7 +529,8 @@ async function handleApi(req, res, url) {
     try {
       const data = await passwordLogin(account, password);
       await establishSession(data, 'password');
-      return send(res, 200, { ok: true, data: statusPayload() });
+      return send(res, 200, { ok: true, data: statusPayload() },
+        { 'Set-Cookie': sessionCookieHeader(state.session, 'password') });
     } catch (e) {
       return send(res, 401, { ok: false, error: `登录失败：${e.message}` });
     }
@@ -483,7 +577,8 @@ async function handleApi(req, res, url) {
       state.session = s;
       state.loginMethod = 'local';
       state.message = '已读取本机 ClassIn 会话';
-      return send(res, 200, { ok: true, data: statusPayload() });
+      return send(res, 200, { ok: true, data: statusPayload() },
+        { 'Set-Cookie': sessionCookieHeader(state.session, 'local') });
     } catch (e) {
       return send(res, 502, { ok: false, error: `读取本机会话失败：${e.message}` });
     }
@@ -494,8 +589,12 @@ async function handleApi(req, res, url) {
     state.session = null;
     state.loginMethod = '';
     state.message = '';
-    return send(res, 200, { ok: true, data: statusPayload() });
+    return send(res, 200, { ok: true, data: statusPayload() },
+      { 'Set-Cookie': clearSessionCookieHeader() });
   }
+
+  // 尝试从签名 Cookie 恢复登录态（云端实例可能已回收）
+  if (state.mode !== 'real') restoreSessionFromCookie(req);
 
   // 以下接口必须已登录
   if (state.mode !== 'real') {
