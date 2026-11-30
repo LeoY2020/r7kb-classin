@@ -57,7 +57,7 @@ class ClassInApi {
     };
   }
 
-  async v2(path, body) {
+  async v2(path, body, hostOverride) {
     const bodyStr = JSON.stringify(body);
     const ts = Math.floor(Date.now() / 1000);
     const headers = {
@@ -80,7 +80,7 @@ class ClassInApi {
       'X-EEO-TS': String(ts),
       'X-EEO-UID': this.s.uid,
     };
-    const res = await fetch(`https://${this.s.host}${path}`, { method: 'POST', headers, body: bodyStr });
+    const res = await fetch(`https://${hostOverride || this.s.host}${path}`, { method: 'POST', headers, body: bodyStr });
     const text = await res.text();
     let json;
     try { json = JSON.parse(text); } catch { json = { raw: text }; }
@@ -89,6 +89,11 @@ class ClassInApi {
       throw new Error(`ClassIn API ${path} 失败: ${e.errno} ${e.error}`);
     }
     return json.data;
+  }
+
+  // 当前账号加入的全部课程/班级（无需 courseId）
+  async listMyCourses(page = 1, pageSize = 200) {
+    return this.v2('/course/app/member/course_list', { page, pageSize }, 'dynamic.eeo.cn');
   }
 
   async legacy(action, params) {

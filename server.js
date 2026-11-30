@@ -190,8 +190,38 @@ async function establishSession(loginData, method) {
   return state.session;
 }
 
+function courseArray(data) {
+  if (!data) return [];
+  if (Array.isArray(data)) return data;
+  return data.list || data.courseList || data.dataList || data.courses || [];
+}
+
 async function realClasses() {
   const s = state.session;
+
+  // 优先使用账号维度的课程列表接口（不依赖本机客户端）
+  try {
+    const api = new ClassInApi(new Session({ ...s, courseId: s.courseId || '' }));
+    const list = courseArray(await api.listMyCourses(1, 200));
+    if (list.length) {
+      state.courses = list;
+      return list.map((c) => {
+        const id = String(c.courseId || c.cno || '');
+        const schoolSid = String(c.schoolUid || c.schoolId || '');
+        return {
+          courseId: id,
+          name: c.courseName || c.courseAlias || `课程 ${id}`,
+          subtitle: c.schoolName || (schoolSid ? `学校 ${schoolSid}` : `courseId ${id}`),
+          schoolName: c.schoolName || '',
+          schoolSid,
+          teachers: [],
+          nameSource: 'course_list',
+          categories: [],
+        };
+      }).filter((c) => c.courseId);
+    }
+  } catch { /* 回退到本机会话里的课程 */ }
+
   const ids = [s.courseId, ...(s.courseIds || [])].filter(Boolean);
   const uniq = [...new Set(ids.map(String))];
   const out = [];
@@ -223,6 +253,13 @@ async function realClasses() {
 
 async function realHomeworks(courseId) {
   const s = state.session;
+  // 选中班级后补全该班级所属学校，供 legacy 接口使用
+  const meta = (state.courses || []).find((c) => String(c.courseId || c.cno) === String(courseId));
+  if (meta) {
+    s.courseId = String(courseId);
+    const sid = meta.schoolUid || meta.schoolId;
+    if (sid) s.schoolSid = String(sid);
+  }
   const api = new ClassInApi(new Session({ ...s, courseId }));
   const cats = await api.listCategories(courseId);
   const categories = (cats && cats.list) || [];
