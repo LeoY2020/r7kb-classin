@@ -9,11 +9,14 @@ const { loadSession, login, SESSION_PATH } = require('./src/session');
 const { loadQuestions, finalize } = require('./src/export');
 const {
   startQrLogin, pollQrLogin, passwordLogin, exchangeToken, sessionFromLoginData, newDeviceId,
-  getVerifyType, getVerifyToken, webLogin, sessionFromWebLogin, createCookieJar,
+  getVerifyType, getVerifyToken, webLogin, sessionFromWebLogin, createCookieJar, SERVER_DEVICE_ID,
 } = require('./src/login');
 
 const PORT = Number(process.env.PORT) || 8787;
 const WEB_DIST = path.join(__dirname, 'web', 'dist');
+// 本机会话读取脚本只在完整项目的本机目录中存在，云端部署不会包含
+const LOCAL_EXTRACTOR = path.join(__dirname, 'scripts', 'extract_session.py');
+const LOCAL_SESSION_SUPPORTED = fs.existsSync(LOCAL_EXTRACTOR);
 
 // 运行状态：登录成功后的真实会话
 const state = { mode: 'none', loginMethod: '', session: null, message: '' };
@@ -76,6 +79,7 @@ function statusPayload() {
     message: state.message,
     session: publicSession(state.session),
     hasLocalSession: fs.existsSync(SESSION_PATH),
+    localSessionSupported: LOCAL_SESSION_SUPPORTED,
   };
 }
 
@@ -122,6 +126,20 @@ async function establishSession(loginData, method) {
   }
   if (!s.uid) throw new Error('登录响应缺少用户 UID');
   if (!s.token) throw new Error('登录响应缺少访问令牌');
+  if (!s.deviceId) s.deviceId = SERVER_DEVICE_ID;
+
+  // 网页登录返回的 JWT 需要换取客户端业务令牌
+  let exchangeError = '';
+  if (s.webLogin) {
+    try {
+      const ex = await exchangeToken(s.uid, s.token);
+      const t = ex && (ex.jwt || ex.token || (ex.bgToken && ex.bgToken.token));
+      if (t) s.token = String(t);
+      if (ex && (ex.schoolId || ex.SID)) s.schoolSid = String(ex.schoolId || ex.SID);
+    } catch (e) {
+      exchangeError = e.message;
+    }
+  }
   if (!s.schoolSid && s.courseId) throw new Error('缺少学校 SID，无法继续');
   if (!s.courseId && s.courseIds && s.courseIds.length) s.courseId = s.courseIds[0];
 
@@ -144,7 +162,8 @@ async function establishSession(loginData, method) {
         throw new Error(`登录成功，但业务接口校验失败：${e2.message}`);
       }
     } else {
-      throw new Error(`登录成功，但业务接口校验失败：${e.message}`);
+      const extra = exchangeError ? `；令牌换取失败：${exchangeError}` : '';
+      throw new Error(`登录成功，但业务接口校验失败：${e.message}${extra}`);
     }
   }
 
@@ -317,6 +336,7 @@ async function handleApi(req, res, url) {
     try {
       const s = sessionFromWebLogin({ loginJWT: jwt });
       if (!s.token) throw new Error('令牌无效');
+      s.webLogin = true;
       await establishSession(s, 'password');
       return send(res, 200, { ok: true, data: statusPayload() });
     } catch (e) {
@@ -370,6 +390,12 @@ async function handleApi(req, res, url) {
   }
 
   if (route === '/api/login/local' && req.method === 'POST') {
+    if (!LOCAL_SESSION_SUPPORTED) {
+      return send(res, 400, {
+        ok: false,
+        error: '云端无法读取你电脑上的 ClassIn 会话，请在本机运行服务后使用此功能',
+      });
+    }
     try {
       let s;
       // 优先复用已保存且可用的会话，避免重复扫描内存

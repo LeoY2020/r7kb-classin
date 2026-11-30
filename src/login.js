@@ -12,6 +12,9 @@ function newDeviceId() {
   return `${crypto.randomUUID()}_${mac}`;
 }
 
+// 服务进程级设备号：扫码建码与轮询必须一致，否则服务端会判定二维码失效
+const SERVER_DEVICE_ID = newDeviceId();
+
 function buildHeaders(body, auth = {}) {
   const ts = Math.floor(Date.now() / 1000);
   const h = {
@@ -22,7 +25,7 @@ function buildHeaders(body, auth = {}) {
     'X-EEO-TS': String(ts),
     'X-EEO-CLIENT-TYPE': '3',
     'X-EEO-CLIENT-VER': CLIENT_VER,
-    'X-EEO-DEVICE-ID': auth.deviceId || newDeviceId(),
+    'X-EEO-DEVICE-ID': auth.deviceId || SERVER_DEVICE_ID,
   };
   if (auth.uid) h['X-EEO-UID'] = String(auth.uid);
   if (auth.token) h['X-EEO-TOKEN'] = auth.token;
@@ -242,4 +245,5 @@ function sessionFromWebLogin(data, cookies = []) {
 module.exports = {
   newDeviceId, v2, startQrLogin, pollQrLogin, passwordLogin, exchangeToken, sessionFromLoginData,
   getVerifyType, getVerifyToken, webLogin, sessionFromWebLogin, createCookieJar,
+  SERVER_DEVICE_ID,
 };

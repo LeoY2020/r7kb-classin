@@ -115,10 +115,12 @@ function LoginView({ status, onPassword, onLocal, onQrDone, loading, error }) {
   useEffect(() => {
     if (tab !== 'qr' || !qr?.uuid) return undefined;
     let stop = false;
+    let fails = 0;
     const timer = setInterval(async () => {
       try {
         const d = await api.qrPoll(qr.uuid);
         if (stop) return;
+        fails = 0;
         if (d.done) {
           stop = true;
           clearInterval(timer);
@@ -128,6 +130,12 @@ function LoginView({ status, onPassword, onLocal, onQrDone, loading, error }) {
         setQrState(d.status === 2 ? 'scanned' : 'waiting');
       } catch (e) {
         if (stop) return;
+        fails += 1;
+        // 偶发网络/状态抖动先继续轮询，连续失败才判定失效
+        if (fails < 3) {
+          setQrError(e.message);
+          return;
+        }
         stop = true;
         clearInterval(timer);
         setQrState('expired');
@@ -242,11 +250,17 @@ function LoginView({ status, onPassword, onLocal, onQrDone, loading, error }) {
           {error ? <div className="alert alert--error">{error}</div> : null}
 
           <div className="login-card__foot">
-            <p>也可以直接读取本机已登录的 ClassIn 客户端会话。</p>
-            <button className="btn btn--ghost" onClick={onLocal} disabled={!!loading}>
-              {loading === 'local' ? '正在读取本机进程…' : '读取本机 ClassIn 会话'}
-            </button>
-            {status?.hasLocalSession ? <span className="chip chip--ok">检测到已保存会话</span> : null}
+            {status?.localSessionSupported ? (
+              <>
+                <p>也可以直接读取本机已登录的 ClassIn 客户端会话。</p>
+                <button className="btn btn--ghost" onClick={onLocal} disabled={!!loading}>
+                  {loading === 'local' ? '正在读取本机进程…' : '读取本机 ClassIn 会话'}
+                </button>
+                {status?.hasLocalSession ? <span className="chip chip--ok">检测到已保存会话</span> : null}
+              </>
+            ) : (
+              <p className="link-muted">云端运行时不支持读取本机会话，请在本机运行服务后使用。</p>
+            )}
           </div>
         </div>
         <p className="login__legal">登录请求直接发送至 ClassIn 服务器</p>
