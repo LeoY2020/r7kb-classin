@@ -152,11 +152,11 @@ function LoginView({ status, onPassword, onLocal, onQrDone, loading, error }) {
       setPhoneNotice('请输入账号');
       return;
     }
-    // 手机号：跳转 ClassIn 官方登录页，成功后带 jwt 回跳（验证码在用户本地完成）
-    if (!value.includes('@') && /^\+?\d[\d\s-]{5,}$/.test(value)) {
-      const redirect = `${window.location.origin}/`;
-      setPhoneNotice('正在跳转 ClassIn 官方登录页，请完成验证…');
-      window.location.href = `https://accounts.eeo.cn/?redirecturl=${encodeURIComponent(redirect)}`;
+    // 手机号（及所有账号）：ClassIn 客户端登录走专有 IM 协议，网页令牌无法调用业务接口，
+    // 因此统一引导使用扫码登录（同一账号在手机 ClassIn 扫码即可，可完整获取作业/答案/解析）。
+    if (!value.includes('@')) {
+      setPhoneNotice('手机号登录暂不可用，请切换到「扫码登录」，用同一账号在手机 ClassIn 扫码。');
+      setTab('qr');
       return;
     }
     if (!password) {
